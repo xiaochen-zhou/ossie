@@ -69,7 +69,6 @@ WITH b_orders AS (
     customers.region,
     customers.region AS area,
     AGG(orders.total_revenue) AS total_revenue,
-    AGG(orders.total_revenue) AS revenue,
     AGG(orders.c1) AS c1,
     AGG(orders.c3) AS c3
   FROM retail_model.orders
@@ -104,7 +103,7 @@ SELECT
   keys.region,
   keys.area,
   b_orders.total_revenue,
-  b_orders.revenue,
+  b_orders.total_revenue AS revenue,
   CAST(b_orders.c1 AS DOUBLE) / CASE WHEN b_customers.present IS NULL THEN 0 ELSE b_customers.c2 END AS revenue_per_customer,
   CAST(b_orders.c3 AS DOUBLE) / CASE WHEN b_customers.present IS NULL THEN 0 ELSE b_customers.c4 END AS per_customer
 FROM keys

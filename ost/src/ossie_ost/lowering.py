@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -640,6 +641,16 @@ def _parse_expression(expression: OssieExpression) -> exp.Expression:
     return _portable_aggregates(tree) if expression_dialect(expression) is None else tree
 
 
+def _can_share(metric: OssieMetric) -> bool:
+    """Share only a simple aggregate of a column or COUNT(*), never a vendor expression or a volatile argument."""
+    if metric.expression.sql is None:
+        return False
+    call = _parse_expression(metric.expression)
+    if not isinstance(call, (exp.Sum, exp.Count, exp.Avg, exp.Min, exp.Max)) or call.expressions:
+        return False
+    return isinstance(call.this, exp.Column) or (isinstance(call, exp.Count) and isinstance(call.this, exp.Star))
+
+
 # Lowering.
 
 
@@ -1048,7 +1059,18 @@ class _Lowerer:
             items = []
             if dimensions and any(c.empty is not None for c in components):
                 items.append(exp.alias_(exp.Literal.number(1), present))
-            items.extend(self._output(c.agg(), columns[id(c)]) for c in components)
+            # Each AGG over a join expands to its own row-identity subquery.
+            # Share a named measure within this branch, keeping the output aliases outside.
+            counts = Counter(c.measure for c in components if c.definition is None)
+            shared = {m.name for m in h.metrics or [] if counts[m.name] > 1 and _can_share(m)}
+            projected: dict[str, exp.Identifier] = {}
+            for c in components:
+                if c.measure in projected:
+                    columns[id(c)] = projected[c.measure]
+                    continue
+                if c.measure in shared:
+                    projected[c.measure] = columns[id(c)]
+                items.append(self._output(c.agg(), columns[id(c)]))
             ctes.append((branch, self._branch(h, joins[key], dimensions, keys, items)))
 
         def value(c: Component) -> exp.Expression:

@@ -88,3 +88,56 @@ def test_only_unqualified_source_tables_can_be_shadowed():
     assert names({"kind": "table", "identifier": ["B_a"]}) == {"b_a"}
     assert names({"kind": "table", "identifier": ["main", "B_a"]}) == set()
     assert names("SELECT 'FROM b_a' FROM main.b_a JOIN B_b ON TRUE") == {"b_b"}
+
+
+def test_repeated_measure_is_evaluated_once_per_branch():
+    sales = dataset("sales", "SELECT 1 id, 350 v UNION ALL SELECT 2, 300")
+    refunds = dataset("refunds", "SELECT 1 id, 25 v UNION ALL SELECT 3, 10")
+    refunds["metrics"].append({"name": "n", "expression": {"sql": "COUNT(*)"}})
+    regions = dataset("regions", "SELECT 1 id, 'EAST' v UNION ALL SELECT 2, 'WEST' UNION ALL SELECT 3, 'NORTH'")
+    net = "COALESCE(AGG(sales.total), 0) - COALESCE(AGG(refunds.total), 0)"
+    model = OssieSemanticModel.model_validate(
+        {
+            "name": "m",
+            "datasets": [sales, refunds, regions],
+            "relationships": [
+                {"name": f"{name}_region", "from": name, "to": "regions", "from_columns": ["id"], "to_columns": ["id"]}
+                for name in ("sales", "refunds")
+            ],
+            "metrics": [{"name": "net", "expression": {"sql": net}}],
+        }
+    )
+    metrics = [
+        {"metric": "sales.total", "alias": "gross"},
+        "refunds.total",
+        "net",
+        "refunds.n",
+        {"metric": "refunds.n", "alias": "qty"},
+    ]
+    result = lower(model, json.dumps({"dimensions": ["regions.v"], "metrics": metrics}))
+    for name in ("sales.total", "refunds.total", "refunds.n"):
+        assert result.sql.count(f"AGG({name})") == 1
+    sql = expand(result.sql, Catalog({"m": result.model}, {}), generated=True)
+    with duckdb.connect() as db:
+        rows = db.execute(sql)
+        assert [col[0] for col in rows.description] == ["v", "gross", "total", "net", "n", "qty"]
+        assert sorted(rows.fetchall()) == [
+            ("EAST", 350, 25, 325, 1, 1),
+            ("NORTH", None, 10, -10, 1, 1),
+            ("WEST", 300, None, 300, 0, 0),
+        ]
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        {"sql": "SUM(RANDOM())"},
+        {"nonportable_dialects": [{"dialect": "ANSI_SQL", "expression": "SUM(v)"}]},
+    ],
+)
+def test_volatile_or_vendor_measure_keeps_each_call(expression):
+    sales = dataset("sales", "raw_sales")
+    sales["metrics"][0]["expression"] = expression
+    model = OssieSemanticModel.model_validate({"name": "m", "datasets": [sales, dataset("refunds", "raw_refunds")]})
+    result = lower(model, '{"metrics":["sales.total", "sales.total", "refunds.total"]}')
+    assert result.sql.count("AGG(sales.total)") == 2
